@@ -130,7 +130,34 @@ class ViewerTest(unittest.TestCase):
 
     def test_keys(self):
         seq = b"n\033[D\033[6~\033[<65;30;30M\033OAq"
-        self.assertEqual(list(viewer["keys"](seq)), ["n", "left", "pgdn", "down", "up", "q"])
+        self.assertEqual(list(viewer["keys"](seq)), ["n", "left", "pgdn", "wheel_down", "up", "q"])
+
+    def test_wheel_momentum_stops_at_edges(self):
+        pages = [A4] * 3
+        v = View(2, "width")
+        _, h, _, _, _, ch = v.layout(SIZE, A4)
+        for code, start, edge, target in [(65, h - ch - 10, h - ch, 3), (64, 10, 0, 1)]:
+            v = View(2, "width", y=start)
+            event, = viewer["keys"](f"\033[<{code};30;30M".encode())
+            with mock.patch("time.monotonic") as clock:
+                for tick in range(10):
+                    clock.return_value = tick * 0.1
+                    v.move(event, SIZE, pages)
+                    v.layout(SIZE, A4)
+                    self.assertEqual((v.page, v.y), (2, edge))
+                clock.return_value = 1.5
+                v.move(event, SIZE, pages)
+                self.assertEqual(v.page, target)
+
+    def test_wheel_on_fitted_page_and_keyboard(self):
+        v = View(1, "page")
+        pages = [A4] * 4
+        with mock.patch("time.monotonic", return_value=1.0):
+            for key in viewer["keys"](b"\033[<65;30;30M" * 5):
+                v.move(key, SIZE, pages)
+            self.assertEqual(v.page, 2)
+            v.move("down", SIZE, pages)
+            self.assertEqual(v.page, 3)
 
     def test_fit_and_pan(self):
         v = View(1, "page")
@@ -214,6 +241,14 @@ class TerminalTest(unittest.TestCase):
         self.assertNotEqual(one, image(second))
         self.assertEqual(one, image(frame(b"p")))
         self.assertIn(b"width 100%", frame(b"w"))
+        wheel = b"\x1b[<65;30;30M"
+        bottom = frame(wheel * 25)
+        self.assertIn(b" 1/", bottom)
+        self.assertIn(b"Y 100%", bottom)
+        os.write(master, wheel * 3)
+        self.assertFalse(select.select([master], [], [], viewer["WHEEL_PAUSE"] + 0.1)[0])
+        self.assertIn(b" 2/", frame(wheel))
+        self.assertIn(b" 1/", frame(b"p"))
         scroll = frame(b"\x1b[B")
         self.assertIn(b",y=96,", scroll)
         self.assertNotIn(b"a=t", scroll)

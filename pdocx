@@ -248,6 +248,9 @@ def screen():
     return Screen(cols, max(1, rows - 1), cw, ch)
 
 
+WHEEL_PAUSE = 0.35  # Seconds of silence before a new scroll can turn a page.
+
+
 @dataclass
 class View:
     page: int
@@ -256,6 +259,8 @@ class View:
     x: int = 0
     y: int = 0
     theme: str = "auto"
+    wheel_direction: str = ""
+    wheel_time: float = 0.0
 
     def layout(self, size, box):
         w, h = box
@@ -277,6 +282,18 @@ class View:
 
     def move(self, key, size, pages):
         width, height, _, _, cw, ch = self.layout(size, pages[self.page - 1])
+        if key in ("wheel_down", "wheel_up"):
+            # SGR mouse events carry no momentum phase. Refresh the timestamp
+            # even for ignored ticks so a long tail cannot turn the page.
+            key = key.removeprefix("wheel_")
+            now = time.monotonic()
+            continuing = key == self.wheel_direction and now - self.wheel_time < WHEEL_PAUSE
+            self.wheel_direction, self.wheel_time = key, now
+            edge = height - ch if key == "down" else 0
+            if continuing and self.y == edge:
+                return
+        else:
+            self.wheel_direction = ""
         last = self.page
         if key in ("n", "right", "pgdn"):
             self.page = min(len(pages), self.page + 1)
@@ -374,9 +391,9 @@ def keys(data):
         if code in ARROWS:
             yield ARROWS[code]
         elif code.startswith(b"<64;"):
-            yield "up"
+            yield "wheel_up"
         elif code.startswith(b"<65;"):
-            yield "down"
+            yield "wheel_down"
         data = data[match.end():]
 
 
