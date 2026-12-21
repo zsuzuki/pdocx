@@ -1,0 +1,496 @@
+#!/usr/bin/env python3
+"""A read-only, paginated DOCX viewer for Ghostty."""
+import argparse
+import base64
+import fcntl
+import functools
+import io
+import math
+import os
+from pathlib import Path
+import re
+import select
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import tty
+import xml.etree.ElementTree as ET
+import zipfile
+from dataclasses import dataclass
+
+try:
+    from PIL import Image, ImageChops, ImageFilter
+except ImportError:
+    Image = None
+
+
+class ViewerError(Exception):
+    pass
+
+
+def executable(name):
+    path = shutil.which(name)
+    if not path and name == "soffice":
+        for root in (Path("/Applications"), Path.home() / "Applications"):
+            binary = root / "LibreOffice.app/Contents/MacOS/soffice"
+            if os.access(binary, os.X_OK):
+                return str(binary)
+    if not path:
+        package = {"soffice": "LibreOffice", "rsvg-convert": "librsvg"}.get(name, "Poppler")
+        raise ViewerError(f"{name} が見つかりません。{package} をインストールしてください。")
+    return path
+
+
+def run(name, *args, data=None):
+    try:
+        result = subprocess.run([executable(name), *args], input=data,
+                                stdin=subprocess.DEVNULL if data is None else None,
+                                capture_output=True, timeout=90,
+                                env={**os.environ, "LC_ALL": "C"})
+    except subprocess.TimeoutExpired:
+        raise ViewerError(f"{name} が90秒以内に完了しませんでした。")
+    if result.returncode:
+        detail = result.stderr.decode(errors="replace").strip()[-500:]
+        raise ViewerError(f"{name} が終了コード {result.returncode} で失敗しました。{detail!r}")
+    return result.stdout
+
+
+def convert(source, work):
+    # Keep lock files and the LibreOffice profile away from the original.
+    docx = work / "input.docx"
+    shutil.copyfile(source, docx)
+    try:
+        with zipfile.ZipFile(docx) as archive:
+            if "word/document.xml" not in archive.namelist():
+                raise ViewerError("Word文書の本文が見つかりません。")
+    except zipfile.BadZipFile:
+        raise ViewerError("DOCXを読み込めません。破損または暗号化されている可能性があります。")
+
+    pdf = docx.with_suffix(".pdf")
+    run("soffice", "-env:UserInstallation=" + (work / "profile").as_uri(),
+        "--headless", "--norestore", "--convert-to", "pdf:writer_pdf_Export",
+        "--outdir", work, docx)
+    if not pdf.is_file():
+        raise ViewerError("LibreOffice がPDFを生成できませんでした。")
+    info = run("pdfinfo", "-f", "1", "-l", "2147483647", pdf)
+    pages = [(float(w), float(h)) for w, h in re.findall(
+        rb"Page\s+\d+ size:\s+([\d.]+) x ([\d.]+) pts", info)]
+    count = re.search(rb"Pages:\s+(\d+)", info)
+    if not count or not pages or len(pages) != int(count[1]):
+        raise ViewerError("PDFのページサイズを取得できませんでした。")
+    return pdf, pages
+
+
+def render(pdf, page, width, height):
+    data = run("pdftoppm", "-png", "-singlefile", "-f", str(page),
+               "-scale-to-x", str(width), "-scale-to-y", str(height), pdf)
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ViewerError("ページをPNGに変換できませんでした。")
+    return data
+
+
+@dataclass(frozen=True)
+class Palette:
+    paper: str
+    ink: str
+    canvas: str
+    bar: str
+    label: str
+
+
+PALETTES = {
+    "light": Palette("ffffff", "000000", "e4e8ec", "d2dce6", "24384b"),
+    "dark":  Palette("22272e", "e3e7eb", "15191e", "303b48", "d6e9fb"),
+    "sepia": Palette("f5ecd7", "46372a", "ded2b9", "d2c1a2", "433321"),
+}
+THEMES = ("auto", *PALETTES)
+
+
+def system_theme():
+    if sys.platform == "darwin" and Image is not None:
+        try:
+            result = subprocess.run(["/usr/bin/defaults", "read", "-g", "AppleInterfaceStyle"],
+                                    capture_output=True, timeout=1)
+            if result.stdout.strip().lower() == b"dark":
+                return "dark"
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return "light"
+
+
+@functools.lru_cache(maxsize=2)
+def color_filter(theme):
+    palette = PALETTES[theme]
+    paper = bytes.fromhex(palette.paper)
+    ink = bytes.fromhex(palette.ink)
+
+    def color(r, g, b):
+        # Split each pixel into black, white and saturated color. Only the
+        # neutral components swap brightness, so a blue link stays blue.
+        low, high = min(r, g, b), max(r, g, b)
+        lift = 0.36 if theme == "dark" else 0.0
+        return tuple(((1 - high) * dark + low * white) / 255
+                     + (channel - low) * (1 - lift) + (high - low) * lift
+                     for channel, dark, white in zip((r, g, b), ink, paper))
+
+    return ImageFilter.Color3DLUT.generate(17, color)
+
+
+SVG = "{http://www.w3.org/2000/svg}"
+HREF = "{http://www.w3.org/1999/xlink}href"
+
+
+def looks_like_photo(uri):
+    # Photos typically have both varied tones and local detail. A smooth
+    # gradient has many tones but very little variation between neighbors.
+    header, _, data = uri.partition(",")
+    if not header.startswith("data:image/") or not header.endswith(";base64"):
+        return False
+    with Image.open(io.BytesIO(base64.b64decode(data))) as sample:
+        sample.thumbnail((192, 192), Image.NEAREST)
+        gray = sample.convert("L")
+        detail = ImageChops.difference(gray, ImageChops.offset(gray, 1, 1))
+        return gray.entropy() >= 4.0 and detail.entropy() >= 2.0
+
+
+def photo_mask(pdf, page, box, width, height):
+    # Cairo otherwise centers the page on a rounded paper size. Use the same
+    # origin and fractional point dimensions as the pdftoppm rendering.
+    w, h = box
+    svg = run("pdftocairo", "-svg", "-f", str(page), "-l", str(page),
+              "-paperw", str(math.ceil(w)), "-paperh", str(math.ceil(h)),
+              "-nocenter", "-noshrink", pdf, "-")
+    if b"<image " not in svg:
+        return None
+    root = ET.fromstring(svg)
+    root.set("viewBox", f"0 0 {w} {h}")
+    root.set("width", str(width))
+    root.set("height", str(height))
+    root.set("preserveAspectRatio", "none")
+    # Keep the original clipping paths and soft masks (e.g. rotated photos).
+    masks = {use.get(HREF) for mask in root.iter(SVG + "mask")
+             for use in mask.iter(SVG + "use")}
+    found = False
+    for node in root.iter():
+        if node.tag == SVG + "image":
+            if "#" + node.get("id", "") in masks:
+                continue
+            photo = looks_like_photo(node.attrib.pop(HREF, ""))
+            found |= photo
+            node.tag = SVG + "rect"
+            node.set("fill", "white" if photo else "black")
+        else:
+            # Text and vector shapes painted over a photo still get the theme.
+            for attr in ("fill", "stroke"):
+                if node.get(attr, "none") != "none":
+                    node.set(attr, "black")
+    if not found:
+        return None
+    png = run("rsvg-convert", "--background-color", "black", data=ET.tostring(root))
+    with Image.open(io.BytesIO(png)) as image:
+        return image.convert("L")
+
+
+def themed_png(data, theme, mask=None):
+    if theme == "light":
+        return data
+    if Image is None:
+        raise ViewerError("dark / sepia には Pillow が必要です。brew install pillow で導入できます。")
+    with Image.open(io.BytesIO(data)) as page:
+        if page.mode != "RGB":
+            page = page.convert("RGB")
+        out = io.BytesIO()
+        tinted = page.filter(color_filter(theme))
+        if mask is not None:
+            tinted.paste(page, mask=mask)
+        tinted.save(out, "PNG", compress_level=2)
+        return out.getvalue()
+
+
+def page_renderer(pdf, pages):
+    cached = functools.lru_cache(maxsize=3)(render)
+    masks = functools.lru_cache(maxsize=3)(photo_mask)
+
+    def draw(page, width, height, theme):
+        data = cached(pdf, page, width, height)
+        if theme == "light":
+            return data
+        mask = masks(pdf, page, pages[page - 1], width, height)
+        return themed_png(data, theme, mask)
+
+    return draw
+
+
+def ansi_color(hex_color, background=False):
+    r, g, b = bytes.fromhex(hex_color)
+    return f"\033[{48 if background else 38};2;{r};{g};{b}m".encode()
+
+
+@dataclass(frozen=True)
+class Screen:
+    cols: int
+    rows: int
+    cw: float
+    ch: float
+
+
+def screen():
+    size = fcntl.ioctl(1, termios.TIOCGWINSZ, bytes(8))
+    rows, cols, width, height = struct.unpack("HHHH", size)
+    cols, rows = max(cols, 1), max(rows, 1)
+    # Some pseudo-terminals only report the grid size.
+    cw, ch = (width / cols, height / rows) if width and height else (16, 32)
+    return Screen(cols, max(1, rows - 1), cw, ch)
+
+
+@dataclass
+class View:
+    page: int
+    mode: str
+    zoom: float = 1.0
+    x: int = 0
+    y: int = 0
+    theme: str = "auto"
+
+    def layout(self, size, box):
+        w, h = box
+        scale = size.cols * size.cw / w
+        if self.mode == "page":
+            scale = min(scale, size.rows * size.ch / h)
+        # Limit the decoded texture size, even on very large Retina displays.
+        limit = min(8192 / max(w, h), math.sqrt(16000000 / (w * h)))
+        self.zoom = min(self.zoom, limit / scale)
+        scale *= self.zoom
+        width, height = max(1, round(w * scale)), max(1, round(h * scale))
+        cols = min(size.cols, max(1, round(width / size.cw)))
+        rows = min(size.rows, max(1, round(height / size.ch)))
+        clip_w = min(width, round(cols * size.cw)) if cols == size.cols else width
+        clip_h = min(height, round(rows * size.ch)) if rows == size.rows else height
+        self.x = min(max(0, self.x), width - clip_w)
+        self.y = min(max(0, self.y), height - clip_h)
+        return width, height, cols, rows, clip_w, clip_h
+
+    def move(self, key, size, pages):
+        width, height, _, _, cw, ch = self.layout(size, pages[self.page - 1])
+        last = self.page
+        if key in ("n", "right", "pgdn"):
+            self.page = min(len(pages), self.page + 1)
+        elif key in ("p", "left", "pgup"):
+            self.page = max(1, self.page - 1)
+        elif key in ("g", "G"):
+            self.page = 1 if key == "g" else len(pages)
+            self.x = self.y = 0
+        elif key in ("w", "f", "0"):
+            self.mode = "width" if key == "w" else "page"
+            self.zoom = 1.0
+            self.x = self.y = 0
+        elif key in ("+", "=", "-"):
+            old = self.zoom
+            self.zoom = max(0.5, min(5.0, old * (0.8 if key == "-" else 1.25)))
+            x, y = self.x, self.y
+            nw, nh, _, _, ncw, nch = self.layout(size, pages[self.page - 1])
+            self.x = round((x + cw / 2) * nw / width - ncw / 2)
+            self.y = round((y + ch / 2) * nh / height - nch / 2)
+        elif key in ("h", "l"):
+            self.x += round(size.cw * (5 if key == "l" else -5))
+        elif key in ("j", "down", " ", "k", "up", "b"):
+            down = key in ("j", "down", " ")
+            if down and self.y >= height - ch:
+                self.page = min(len(pages), self.page + 1)
+            elif not down and self.y == 0 and self.page > 1:
+                self.page -= 1
+                self.y = 8192  # Clamp to the bottom of the preceding page.
+                return
+            else:
+                step = round(ch * 0.9 if key in (" ", "b") else size.ch * 3)
+                self.y += step if down else -step
+        if last != self.page:
+            self.x = self.y = 0
+
+
+ESC = b"\x1b"
+CSI = ESC + b"["
+IMAGE_ID = 73123
+
+
+def graphics(params, data=b""):
+    return ESC + b"_G" + f"i={IMAGE_ID},q=2,{params};".encode() + data + ESC + b"\\"
+
+
+def upload(png):
+    encoded = base64.b64encode(png)
+    chunks = []
+    for offset in range(0, len(encoded), 4096):
+        data = encoded[offset:offset + 4096]
+        more = int(offset + len(data) < len(encoded))
+        if offset == 0:
+            chunks.append(graphics(f"a=t,f=100,m={more}", data))
+        else:
+            chunks.append(ESC + b"_G" + f"m={more};".encode() + data + ESC + b"\\")
+    return b"".join(chunks)
+
+
+def status(view, total, size, width, height, cw, ch, theme):
+    text = f" {view.page}/{total}  {view.mode} {view.zoom:.0%}"
+    if height > ch:
+        text += f"  Y {view.y / (height - ch):.0%}"
+    if width > cw:
+        text += f"  X {view.x / (width - cw):.0%}"
+    text += "  " + ("auto/" if view.theme == "auto" else "") + theme
+    theme_hint = "   t theme  a auto" if Image else "   themes need Pillow"
+    for hint in ("   q quit", theme_hint, "   f page  w width", "   +/- zoom", "   n/p next/prev", "   hjkl pan"):
+        if len(text + hint) <= size.cols:
+            text += hint
+    palette = PALETTES[theme]
+    return (f"\033[{size.rows + 1};1H".encode() + ansi_color(palette.bar, True) +
+            ansi_color(palette.label) + f"{text[:size.cols]:<{size.cols}}\033[0m".encode())
+
+
+def write(data):
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+
+
+ARROWS = {b"A": "up", b"B": "down", b"C": "right", b"D": "left",
+          b"5~": "pgup", b"6~": "pgdn", b"H": "g", b"F": "G"}
+SEQUENCE = re.compile(rb"\x1b(?:\[|O)([0-9;<]*[A-Za-z~])")
+
+
+def keys(data):
+    while data:
+        if data[0] != 27:
+            yield chr(data[0])
+            data = data[1:]
+            continue
+        match = SEQUENCE.match(data)
+        if not match:
+            return
+        code = match[1]
+        if code in ARROWS:
+            yield ARROWS[code]
+        elif code.startswith(b"<64;"):
+            yield "up"
+        elif code.startswith(b"<65;"):
+            yield "down"
+        data = data[match.end():]
+
+
+def show(pdf, pages, view):
+    previous = None
+    next_check = 0
+    theme = "light"
+    draw = page_renderer(pdf, pages)
+    saved = termios.tcgetattr(0)
+    try:
+        tty.setraw(0)
+        write(b"\033[?1049h\033[?25l\033[?1000h\033[?1006h\033[2J")
+        while True:
+            if view.theme != "auto":
+                theme = view.theme
+            elif time.monotonic() >= next_check:
+                theme = system_theme()
+                next_check = time.monotonic() + 3
+            size = screen()
+            width, height, cols, rows, cw, ch = view.layout(size, pages[view.page - 1])
+            texture = view.page, width, height, theme
+            frame = texture, size, view.x, view.y, view.mode, view.zoom, view.theme
+            if previous != frame:
+                # Scrolling only changes the source rectangle of the resident image.
+                if previous is None or previous[:2] != frame[:2]:
+                    png = draw(*texture)
+                    canvas = ansi_color(PALETTES[theme].canvas, True)
+                    payload = graphics("a=d,d=I") + canvas + CSI + b"2J" + CSI + b"0m" + upload(png)
+                else:
+                    payload = graphics("a=d,d=i")
+                top = 1 + (size.rows - rows) // 2
+                left = 1 + (size.cols - cols) // 2
+                place = graphics(f"a=p,C=1,c={cols},r={rows},x={view.x},y={view.y},w={cw},h={ch}")
+                write(CSI + b"?2026h" + payload +
+                      f"\033[{top};{left}H".encode() + place +
+                      status(view, len(pages), size, width, height, cw, ch, theme) + CSI + b"?2026l")
+                previous = frame
+            if select.select([0], [], [], 0.15)[0]:
+                data = os.read(0, 1024)
+                if not data:
+                    return
+                for key in keys(data):
+                    if key in ("q", "Q", "\x03", "\x04"):
+                        return
+                    if key == "t" and Image is not None:
+                        choices = THEMES[1:]
+                        theme = choices[(choices.index(theme) + 1) % len(choices)]
+                        view.theme = theme
+                    elif key == "a":
+                        view.theme = "auto"
+                        next_check = 0
+                    else:
+                        view.move(key, size, pages)
+    finally:
+        try:
+            write(graphics("a=d,d=I") + b"\033[?2026l\033[?1006l\033[?1000l\033[0m\033[?25h\033[?1049l")
+        finally:
+            termios.tcsetattr(0, termios.TCSAFLUSH, saved)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Ghostty で DOCX を印刷レイアウトで表示します。",
+        epilog="n/p または左右でページ送り、上下でスクロール、w で幅合わせ、f で全体、+/- で拡縮、t で配色変更、a で自動、q で終了。")
+    parser.add_argument("file", type=Path, help="表示する .docx")
+    parser.add_argument("-p", "--page", type=int, default=1, help="開始ページ (1から)")
+    parser.add_argument("-w", "--width", action="store_true", help="画面幅に合わせて開く")
+    parser.add_argument("--theme", choices=THEMES,
+                        help="表示テーマ (既定はmacOSに連動、PNG出力は元の配色)")
+    parser.add_argument("--png", type=Path, help="指定ページをPNGに保存して終了 (上書き不可)")
+    args = parser.parse_args()
+    if args.theme is None:
+        args.theme = "light" if args.png else os.getenv("PDOCX_THEME", "auto")
+    if args.theme not in THEMES:
+        parser.error("PDOCX_THEME は auto / light / dark / sepia から指定してください。")
+    if args.theme in ("dark", "sepia") and Image is None:
+        parser.error("dark / sepia には Pillow が必要です。brew install pillow で導入できます。")
+    if args.file.suffix.lower() != ".docx" or not args.file.is_file():
+        parser.error("存在する .docx ファイルを指定してください。")
+    if args.page < 1:
+        parser.error("ページ番号は1以上で指定してください。")
+    if not args.png:
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            parser.error("Ghostty で実行するか --png 出力先.png を指定してください。")
+        if os.getenv("TMUX") or os.getenv("STY"):
+            parser.error("tmux / screen の外で Ghostty から直接実行してください。")
+        if not (os.getenv("TERM_PROGRAM", "").lower() in ("ghostty", "kitty")
+                or os.getenv("TERM") in ("xterm-ghostty", "xterm-kitty")):
+            parser.error("Ghostty から直接実行してください。")
+        print("DOCX を変換中…", end="\r", file=sys.stderr, flush=True)
+    with tempfile.TemporaryDirectory(prefix="pdocx-") as tmp:
+        pdf, pages = convert(args.file, Path(tmp).resolve())
+        if args.page > len(pages):
+            raise ViewerError(f"ページ番号が範囲外です (全{len(pages)}ページ)。")
+        if args.png:
+            w, h = pages[args.page - 1]
+            theme = system_theme() if args.theme == "auto" else args.theme
+            png = page_renderer(pdf, pages)(args.page, round(w * 2), round(h * 2), theme)
+            with args.png.open("xb") as out:
+                out.write(png)
+        else:
+            print("\033[2K", end="", file=sys.stderr, flush=True)
+            show(pdf, pages, View(args.page, "width" if args.width else "page", theme=args.theme))
+
+
+def stop(signum, frame):
+    raise SystemExit(128 + signum)
+
+
+if __name__ == "__main__":
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, stop)
+    try:
+        main()
+    except (OSError, ViewerError, termios.error) as error:
+        sys.exit(f"pdocx: {error}")
+    except KeyboardInterrupt:
+        sys.exit(130)

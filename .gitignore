@@ -1,0 +1,14 @@
+# Local documents and rendered previews
+*.[dD][oO][cC][xX]
+*.[pP][dD][fF]
+*.[pP][nN][gG]
+*.[jJ][pP][gG]
+*.[jJ][pP][eE][gG]
+
+# Local settings and caches
+.DS_Store
+.env
+.env.*
+.venv/
+__pycache__/
+*.py[cod]
