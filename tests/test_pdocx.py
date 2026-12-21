@@ -16,6 +16,8 @@ import tempfile
 import termios
 import time
 import unittest
+import xml.etree.ElementTree as ET
+import zipfile
 from unittest import mock
 
 CLI = Path(__file__).resolve().parents[1] / "pdocx"
@@ -31,6 +33,152 @@ def image(frame):
     assert all(flag == b"1" for flag, _ in chunks[:-1])
     assert all(len(chunk) <= 4096 for _, chunk in chunks)
     return base64.b64decode(b"".join(chunk for _, chunk in chunks), validate=True)
+
+
+class JapaneseFontTest(unittest.TestCase):
+    w = "{" + viewer["WORD"] + "}"
+
+    def document(self, body):
+        return (f'<w:document xmlns:w="{viewer["WORD"]}" xmlns:extra="urn:extra" '
+                f'xmlns:mc="urn:compat" mc:Ignorable="extra"><w:body>{body}'
+                '</w:body></w:document>').encode()
+
+    def styles(self, body):
+        return f'<w:styles xmlns:w="{viewer["WORD"]}">{body}</w:styles>'.encode()
+
+    def fallback(self, doc, styles, installed=(), font_table=None):
+        names = None if installed is None else {
+            viewer["font_key"](s) for s in (*installed, viewer["MINCHO"], viewer["GOTHIC"])}
+        parts = viewer["japanese_font_parts"]
+        with zipfile.ZipFile(io.BytesIO(), "w") as archive:
+            archive.writestr("word/document.xml", doc)
+            archive.writestr("word/styles.xml", styles)
+            if font_table:
+                archive.writestr("word/fontTable.xml", font_table)
+            with mock.patch.dict(parts.__globals__, installed_fonts=lambda: names):
+                updates, self.changes = parts(archive)
+            return updates.get("word/document.xml")
+
+    def test_language_detection(self):
+        for text in ("日本語の文章です", "カタカナ", "ﾃｽﾄ"):
+            self.assertTrue(viewer["looks_japanese"](text))
+        for text in ("", "漢字文章", "这是中文的文章", "한글 문서", "English", "中文" * 40 + "テスト"):
+            self.assertFalse(viewer["looks_japanese"](text))
+
+    def test_pandoc_defaults_and_styles(self):
+        doc = self.document("""
+            <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>見出し</w:t></w:r></w:p>
+            <w:p><w:r><w:rPr><w:rFonts w:ascii="Aptos" w:hint="eastAsia"
+              w:eastAsiaTheme="minorEastAsia"/><w:b/></w:rPr><w:t>日本語の本文です。</w:t></w:r>
+            <w:r><w:t>ABC</w:t></w:r></w:p>""")
+        styles = self.styles("""
+            <w:docDefaults><w:rPrDefault><w:rPr><w:lang w:eastAsia="zh-CN"/>
+              <w:rFonts w:eastAsiaTheme="minorEastAsia"/></w:rPr></w:rPrDefault></w:docDefaults>
+            <w:style w:styleId="Heading1"><w:rPr>
+              <w:rFonts w:eastAsiaTheme="majorEastAsia"/></w:rPr></w:style>""")
+        updated = self.fallback(doc, styles)
+        self.assertEqual(self.changes, {("", viewer["GOTHIC"]), ("", viewer["MINCHO"])})
+        self.assertIn(b'xmlns:extra="urn:extra"', updated)
+        root = ET.fromstring(updated)
+        title, body = root.iter(self.w + "rFonts")
+        self.assertEqual(title.get(self.w + "eastAsia"), "Hiragino Sans")
+        self.assertEqual(body.get(self.w + "eastAsia"), "Hiragino Mincho ProN")
+        self.assertEqual(body.get(self.w + "ascii"), "Aptos")
+        self.assertEqual(body.get(self.w + "hint"), "eastAsia")
+        self.assertNotIn(self.w + "eastAsiaTheme", body.attrib)
+        self.assertIsNotNone(root.find(".//" + self.w + "b"))
+        self.assertIsNone(self.fallback(updated, styles))
+
+    def test_respect_named_fonts(self):
+        styles = self.styles("""
+            <w:style w:styleId="Base"><w:rPr><w:rFonts w:eastAsia="游明朝"/></w:rPr></w:style>
+            <w:style w:styleId="Derived"><w:basedOn w:val="Base"/></w:style>
+            <w:style w:styleId="Em"><w:rPr><w:rFonts w:eastAsia="メイリオ"/></w:rPr></w:style>""")
+        doc = self.document("""
+            <w:p><w:pPr><w:pStyle w:val="Derived"/></w:pPr>
+              <w:r><w:t>継承されたフォント</w:t></w:r></w:p>
+            <w:p><w:r><w:rPr><w:rStyle w:val="Em"/></w:rPr><w:t>文字スタイル</w:t></w:r>
+              <w:r><w:rPr><w:rFonts w:eastAsia="Osaka"/></w:rPr><w:t>直接指定</w:t></w:r>
+              <w:r><w:t>指定なし</w:t></w:r></w:p>""")
+        root = ET.fromstring(self.fallback(doc, styles, installed=("Yu Mincho", "Meiryo")))
+        runs = list(root.iter(self.w + "r"))
+        self.assertEqual([next((f.get(self.w + "eastAsia") for f in r.iter(self.w + "rFonts")), None)
+                          for r in runs], [None, None, "Osaka", "Hiragino Mincho ProN"])
+        defaults = self.styles("""<w:docDefaults><w:rPrDefault><w:rPr>
+            <w:rFonts w:eastAsia="游明朝"/></w:rPr></w:rPrDefault></w:docDefaults>""")
+        self.assertIsNone(self.fallback(doc, defaults, installed=("游明朝", "メイリオ")))
+        self.assertFalse(self.changes)
+
+    def test_missing_font_aliases(self):
+        serif = ["ＭＳ 明朝", "MS明朝", "ms mincho", "ＭＳ Ｐ明朝", "MS PMincho", "游明朝", "YuMincho"]
+        sans = ["ＭＳ ゴシック", "MS Gothic", "MS Pゴシック", "MS PGothic",
+                "メイリオ", "Meiryo", "游ゴシック", "Yu Gothic"]
+        body = "".join(f'<w:r><w:rPr><w:rFonts w:eastAsia="{face}" w:ascii="Arial"/></w:rPr>'
+                       '<w:t>日本語</w:t></w:r>' for face in serif + sans)
+        result = self.fallback(self.document(f"<w:p>{body}</w:p>"), self.styles(""))
+        fonts = list(ET.fromstring(result).iter(self.w + "rFonts"))
+        self.assertEqual([f.get(self.w + "eastAsia") for f in fonts],
+                         [viewer["MINCHO"]] * len(serif) + [viewer["GOTHIC"]] * len(sans))
+        self.assertTrue(all(f.get(self.w + "ascii") == "Arial" for f in fonts))
+        self.assertEqual(len(self.changes), 7)
+
+    def test_fallback_precedence(self):
+        doc = self.document("""
+          <w:p><w:r><w:t>文書の既定</w:t></w:r>
+            <w:r><w:rPr><w:rFonts w:eastAsia="Osaka"/></w:rPr><w:t>直接指定</w:t></w:r></w:p>
+          <w:p><w:pPr><w:pStyle w:val="Derived"/></w:pPr>
+            <w:r><w:t>段落スタイル</w:t></w:r>
+            <w:r><w:rPr><w:rStyle w:val="Em"/></w:rPr><w:t>文字スタイル</w:t></w:r></w:p>""")
+        styles = self.styles("""
+          <w:docDefaults><w:rPrDefault><w:rPr>
+            <w:rFonts w:eastAsia="MS Mincho"/></w:rPr></w:rPrDefault></w:docDefaults>
+          <w:style w:styleId="Base"><w:rPr><w:rFonts w:eastAsia="游ゴシック"/></w:rPr></w:style>
+          <w:style w:styleId="Derived"><w:basedOn w:val="Base"/></w:style>
+          <w:style w:styleId="Em"><w:rPr><w:rFonts w:eastAsia="游明朝"/></w:rPr></w:style>""")
+        root = ET.fromstring(self.fallback(doc, styles, installed=("Yu Mincho",)))
+        self.assertEqual([f.get(self.w + "eastAsia") for f in root.iter(self.w + "rFonts")],
+                         [viewer["MINCHO"], "Osaka", viewer["GOTHIC"]])
+        self.assertEqual(self.changes, {("MS Mincho", viewer["MINCHO"]), ("Yu Gothic", viewer["GOTHIC"])})
+
+    def test_embedded_and_installed_fonts(self):
+        doc = self.document('<w:p><w:r><w:rPr><w:rFonts w:eastAsia="MS Mincho"/></w:rPr>'
+                            '<w:t>これは本文です</w:t></w:r></w:p>')
+        table = (f'<w:fonts xmlns:w="{viewer["WORD"]}"><w:font w:name="ＭＳ 明朝">'
+                 '<w:embedRegular/></w:font></w:fonts>')
+        self.assertIsNone(self.fallback(doc, self.styles(""), font_table=table))
+        self.assertFalse(self.changes)
+        self.assertIsNone(self.fallback(doc, self.styles(""), installed=("ＭＳ 明朝",)))
+        self.assertFalse(self.changes)
+        self.assertIsNone(self.fallback(doc, self.styles(""), installed=None))
+        self.assertFalse(self.changes)
+
+    def test_warning(self):
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            self.assertEqual(viewer["font_warning"](set()), "")
+            self.assertFalse(err.getvalue())
+            notice = viewer["font_warning"]({("MS Mincho", viewer["MINCHO"]), ("", viewer["GOTHIC"])})
+            self.assertEqual(err.getvalue().count("警告"), 1)
+            self.assertIn("ＭＳ 明朝 → Hiragino Mincho ProN", err.getvalue())
+            self.assertIn("未指定 → Hiragino Sans", err.getvalue())
+        status = viewer["status"](View(1, "page"), 2, SIZE, 10, 10, 10, 10, "light", notice)
+        self.assertIn(b"! auto font: Hiragino Mincho/Sans", status)
+
+    def test_conversion_copy(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(sys, "platform", "darwin"):
+            src, dst = (Path(directory) / f for f in ("source.docx", "input.docx"))
+            for text, change in [("没有日语假名", False), ("かなを含む文章", True)]:
+                with zipfile.ZipFile(src, "w") as z:
+                    z.writestr("word/document.xml", self.document(f"<w:p><w:r><w:t>{text}</w:t></w:r></w:p>"))
+                    z.writestr("word/header1.xml", self.document("<w:p><w:r><w:t>表題</w:t></w:r></w:p>"))
+                    z.writestr("word/media/photo.png", b"image")
+                before = src.read_bytes()
+                viewer["prepare_docx"](src, dst)
+                self.assertEqual(src.read_bytes(), before)
+                self.assertEqual(dst.read_bytes() != before, change)
+                with zipfile.ZipFile(dst) as z:
+                    self.assertEqual(z.read("word/media/photo.png"), b"image")
+                    for part in ("word/document.xml", "word/header1.xml"):
+                        self.assertEqual(b"Hiragino" in z.read(part), change)
 
 
 class ViewerTest(unittest.TestCase):
@@ -233,11 +381,15 @@ class TerminalTest(unittest.TestCase):
 
         first = frame()
         self.assertIn(b" 1/", first)
+        if b"! auto font" in first:
+            self.assertEqual(first.count("警告".encode()), 1)
         one = image(first)
         self.assertEqual(one[:8], b"\x89PNG\r\n\x1a\n")
         self.assertEqual(struct.unpack(">II", one[16:24])[1], 960)
         second = frame(b"\x1b[C")
         self.assertIn(b" 2/", second)
+        self.assertNotIn("警告".encode(), second)
+        self.assertEqual(b"! auto font" in first, b"! auto font" in second)
         self.assertNotEqual(one, image(second))
         self.assertEqual(one, image(frame(b"p")))
         self.assertIn(b"width 100%", frame(b"w"))

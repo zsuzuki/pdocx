@@ -19,9 +19,12 @@ import tempfile
 import termios
 import time
 import tty
+import unicodedata
 import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass
+from xml.dom import minidom
+from xml.parsers.expat import ExpatError
 
 try:
     from PIL import Image, ImageChops, ImageFilter
@@ -41,7 +44,8 @@ def executable(name):
             if os.access(binary, os.X_OK):
                 return str(binary)
     if not path:
-        package = {"soffice": "LibreOffice", "rsvg-convert": "librsvg"}.get(name, "Poppler")
+        package = {"soffice": "LibreOffice", "rsvg-convert": "librsvg",
+                   "fc-list": "Fontconfig"}.get(name, "Poppler")
         raise ViewerError(f"{name} が見つかりません。{package} をインストールしてください。")
     return path
 
@@ -60,16 +64,219 @@ def run(name, *args, data=None):
     return result.stdout
 
 
-def convert(source, work):
-    # Keep lock files and the LibreOffice profile away from the original.
-    docx = work / "input.docx"
-    shutil.copyfile(source, docx)
+WORD = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+KANA = re.compile(r"[ぁ-ゖァ-ヺｦ-ﾝ]")
+HAN = re.compile(r"[㐀-䶿一-鿿豈-﫿]")
+MINCHO = "Hiragino Mincho ProN"
+GOTHIC = "Hiragino Sans"
+
+
+def font_key(name):
+    return "".join(unicodedata.normalize("NFKC", name).casefold().split())
+
+
+# Match localized family names as well as the English names stored by Word.
+FONT_RULES = {
+    "MS Mincho": ("ＭＳ 明朝", MINCHO),
+    "MS PMincho": ("ＭＳ Ｐ明朝", MINCHO),
+    "Yu Mincho": ("游明朝", MINCHO),
+    "MS Gothic": ("ＭＳ ゴシック", GOTHIC),
+    "MS PGothic": ("ＭＳ Ｐゴシック", GOTHIC),
+    "Meiryo": ("メイリオ", GOTHIC),
+    "Yu Gothic": ("游ゴシック", GOTHIC),
+}
+FAMILY = {font_key(alias): name for name, (local, _) in FONT_RULES.items()
+          for alias in (name, local)}
+
+
+@functools.lru_cache(maxsize=1)
+def installed_fonts():
+    # fc-match always offers a substitute. Only an exact family match counts.
     try:
-        with zipfile.ZipFile(docx) as archive:
+        data = run("fc-list", "--format=%{family}\n%{fullname}\n%{postscriptname}\n")
+    except (ViewerError, OSError):
+        return None
+    return {font_key(name) for name in re.split("[,\n]", data.decode(errors="replace"))
+            if name.strip()} or None
+
+
+def embedded_fonts(archive):
+    if "word/fontTable.xml" not in archive.namelist():
+        return set()
+    w = "{" + WORD + "}"
+    table = ET.fromstring(archive.read("word/fontTable.xml"))
+    return {font_key(font.get(w + "name", "")) for font in table.iter(w + "font")
+            if any(child.tag.startswith(w + "embed") for child in font)}
+
+
+def looks_japanese(text):
+    # Do not infer Japanese from shared Han characters alone, or from a
+    # short Japanese quotation in an otherwise Chinese or Korean document.
+    kana = len(KANA.findall(text))
+    cjk = kana + len(HAN.findall(text)) + len(re.findall("[가-힣]", text))
+    return kana >= 3 and kana * 10 >= cjk
+
+
+def word_child(node, name):
+    if node is not None:
+        return next((c for c in node.childNodes
+                     if c.namespaceURI == WORD and c.localName == name), None)
+
+
+def word_attr(node, name="val"):
+    return node.getAttributeNS(WORD, name).strip() if node is not None else ""
+
+
+def word_text(node):
+    return "".join(c.data for t in node.getElementsByTagNameNS(WORD, "t")
+                   for c in t.childNodes if c.nodeType == c.TEXT_NODE)
+
+
+def font_resolver(sheet, japanese, embedded, changes):
+    """Resolve direct formatting before character, paragraph, table and document styles."""
+    defaults = word_child(sheet.documentElement, "docDefaults")
+    default_run = word_child(word_child(defaults, "rPrDefault"), "rPr")
+    default_face = word_attr(word_child(default_run, "rFonts"), "eastAsia")
+
+    def substitute(name):
+        family = FAMILY.get(font_key(name))
+        if not family:
+            return None
+        local, replacement = FONT_RULES[family]
+        names = {font_key(family), font_key(local)}
+        if names & embedded:
+            return None
+        available = installed_fonts()
+        if available is None or names & available or font_key(replacement) not in available:
+            return None
+        changes.add((family, replacement))
+        return replacement
+
+    by_id, default_ids = {}, {}
+    for style in sheet.getElementsByTagNameNS(WORD, "style"):
+        sid = word_attr(style, "styleId")
+        by_id[sid] = style
+        if word_attr(style, "default") in ("1", "true", "on"):
+            default_ids[word_attr(style, "type")] = sid
+
+    def inherited(sid):
+        seen = set()
+        while sid in by_id and sid not in seen:
+            seen.add(sid)
+            style = by_id[sid]
+            yield style
+            sid = word_attr(word_child(style, "basedOn"))
+
+    def font_for(run, props):
+        fonts = word_child(props, "rFonts")
+        direct = word_attr(fonts, "eastAsia")
+        if direct:
+            return substitute(direct)
+        styles_used = [("character", word_child(props, "rStyle"))]
+        parent = run.parentNode
+        while parent is not None:
+            if parent.namespaceURI == WORD and parent.localName == "p":
+                ppr = word_child(parent, "pPr")
+                styles_used.append(("paragraph", word_child(ppr, "pStyle")))
+            if parent.namespaceURI == WORD and parent.localName == "tbl":
+                tblpr = word_child(parent, "tblPr")
+                styles_used.append(("table", word_child(tblpr, "tblStyle")))
+            parent = parent.parentNode
+
+        heading = word_attr(fonts, "eastAsiaTheme") == "majorEastAsia"
+        for kind, ref in styles_used:
+            for style in inherited(word_attr(ref) or default_ids.get(kind)):
+                style_fonts = word_child(word_child(style, "rPr"), "rFonts")
+                named = word_attr(style_fonts, "eastAsia")
+                if named:
+                    return substitute(named)
+                name = word_attr(word_child(style, "name")).lower()
+                if (word_attr(style_fonts, "eastAsiaTheme") == "majorEastAsia"
+                        or name in ("title", "subtitle") or name.startswith("heading ")):
+                    heading = True
+        if default_face:
+            return substitute(default_face)
+        if japanese:
+            face = GOTHIC if heading else MINCHO
+            changes.add(("", face))
+            return face
+        return None
+
+    return font_for
+
+
+def apply_japanese_fonts(doc, font_for):
+    changed = False
+    for run in doc.getElementsByTagNameNS(WORD, "r"):
+        value = word_text(run)
+        if not (KANA.search(value) or HAN.search(value)):
+            continue
+        props = word_child(run, "rPr")
+        face = font_for(run, props)
+        if not face:
+            continue
+        if props is None:
+            props = doc.createElementNS(WORD, "w:rPr")
+            run.insertBefore(props, run.firstChild)
+        fonts = word_child(props, "rFonts")
+        if fonts is None:
+            fonts = doc.createElementNS(WORD, "w:rFonts")
+            style = word_child(props, "rStyle")
+            props.insertBefore(fonts, style.nextSibling if style else props.firstChild)
+        if fonts.hasAttributeNS(WORD, "eastAsiaTheme"):
+            fonts.removeAttributeNS(WORD, "eastAsiaTheme")
+        fonts.setAttributeNS(WORD, "w:eastAsia", face)
+        changed = True
+    if changed:
+        doc.documentElement.setAttribute("xmlns:w", WORD)
+        return doc.toxml(encoding="utf-8")
+
+
+def japanese_font_parts(archive):
+    # The DOM preserves namespace declarations referenced only by mc:Ignorable.
+    main = "word/document.xml"
+    with minidom.parseString(archive.read(main)) as doc:
+        japanese = looks_japanese(word_text(doc))
+        changes = set()
+        styles = (archive.read("word/styles.xml") if "word/styles.xml" in archive.namelist()
+                  else b"<styles/>")
+        with minidom.parseString(styles) as sheet:
+            font_for = font_resolver(sheet, japanese, embedded_fonts(archive), changes)
+            parts = {main: apply_japanese_fonts(doc, font_for)}
+            for name in archive.namelist():
+                if re.fullmatch(r"word/(?:(?:header|footer)\d+|footnotes|endnotes)\.xml", name):
+                    with minidom.parseString(archive.read(name)) as part:
+                        parts[name] = apply_japanese_fonts(part, font_for)
+            return {name: data for name, data in parts.items() if data is not None}, changes
+
+
+def prepare_docx(source, docx):
+    # Only the temporary copy is changed. Keep relationships, styles and media.
+    try:
+        with zipfile.ZipFile(source) as archive:
             if "word/document.xml" not in archive.namelist():
                 raise ViewerError("Word文書の本文が見つかりません。")
+            updates, changes = japanese_font_parts(archive) if sys.platform == "darwin" else ({}, set())
+            if updates:
+                with zipfile.ZipFile(docx, "w", zipfile.ZIP_DEFLATED) as out:
+                    for entry in archive.infolist():
+                        if entry.filename in updates:
+                            out.writestr(entry.filename, updates[entry.filename])
+                        else:
+                            with archive.open(entry) as src, out.open(entry.filename, "w") as dst:
+                                shutil.copyfileobj(src, dst)
+                return changes
+    except (ExpatError, ET.ParseError):
+        pass  # Leave recovery of nonstandard XML to LibreOffice.
     except zipfile.BadZipFile:
         raise ViewerError("DOCXを読み込めません。破損または暗号化されている可能性があります。")
+    shutil.copyfile(source, docx)
+    return set()
+
+
+def convert(source, work):
+    docx = work / "input.docx"
+    changes = prepare_docx(source, docx)
 
     pdf = docx.with_suffix(".pdf")
     run("soffice", "-env:UserInstallation=" + (work / "profile").as_uri(),
@@ -83,7 +290,7 @@ def convert(source, work):
     count = re.search(rb"Pages:\s+(\d+)", info)
     if not count or not pages or len(pages) != int(count[1]):
         raise ViewerError("PDFのページサイズを取得できませんでした。")
-    return pdf, pages
+    return pdf, pages, changes
 
 
 def render(pdf, page, width, height):
@@ -352,13 +559,34 @@ def upload(png):
     return b"".join(chunks)
 
 
-def status(view, total, size, width, height, cw, ch, theme):
+def font_warning(changes):
+    """Show details once on stderr and return a short, ASCII-only status label."""
+    if not changes:
+        return ""
+    details, labels = [], []
+    for target, label in ((MINCHO, "Mincho"), (GOTHIC, "Sans")):
+        sources = sorted(source for source, face in changes if face == target)
+        if sources:
+            names = "、".join(FONT_RULES[s][0] if s else "未指定" for s in sources)
+            details.append(f"{names} → {target}")
+            labels.append(label)
+    print("pdocx: 警告　日本語フォントを自動選択しました（" + "、".join(details) + "）",
+          file=sys.stderr, flush=True)
+    return "! auto font: Hiragino " + "/".join(labels)
+
+
+def status(view, total, size, width, height, cw, ch, theme, notice=""):
     text = f" {view.page}/{total}  {view.mode} {view.zoom:.0%}"
     if height > ch:
         text += f"  Y {view.y / (height - ch):.0%}"
     if width > cw:
         text += f"  X {view.x / (width - cw):.0%}"
     text += "  " + ("auto/" if view.theme == "auto" else "") + theme
+    if notice:
+        if len(text) + len(notice) + 2 <= size.cols:
+            text += "  " + notice
+        else:
+            text = " ! font" + text
     theme_hint = "   t theme  a auto" if Image else "   themes need Pillow"
     for hint in ("   q quit", theme_hint, "   f page  w width", "   +/- zoom", "   n/p next/prev", "   hjkl pan"):
         if len(text + hint) <= size.cols:
@@ -397,7 +625,7 @@ def keys(data):
         data = data[match.end():]
 
 
-def show(pdf, pages, view):
+def show(pdf, pages, view, notice=""):
     previous = None
     next_check = 0
     theme = "light"
@@ -429,7 +657,7 @@ def show(pdf, pages, view):
                 place = graphics(f"a=p,C=1,c={cols},r={rows},x={view.x},y={view.y},w={cw},h={ch}")
                 write(CSI + b"?2026h" + payload +
                       f"\033[{top};{left}H".encode() + place +
-                      status(view, len(pages), size, width, height, cw, ch, theme) + CSI + b"?2026l")
+                      status(view, len(pages), size, width, height, cw, ch, theme, notice) + CSI + b"?2026l")
                 previous = frame
             if select.select([0], [], [], 0.15)[0]:
                 data = os.read(0, 1024)
@@ -484,9 +712,12 @@ def main():
             parser.error("Ghostty から直接実行してください。")
         print("DOCX を変換中…", end="\r", file=sys.stderr, flush=True)
     with tempfile.TemporaryDirectory(prefix="pdocx-") as tmp:
-        pdf, pages = convert(args.file, Path(tmp).resolve())
+        pdf, pages, changes = convert(args.file, Path(tmp).resolve())
+        if not args.png:
+            print("\033[2K", end="", file=sys.stderr, flush=True)
         if args.page > len(pages):
             raise ViewerError(f"ページ番号が範囲外です (全{len(pages)}ページ)。")
+        notice = font_warning(changes)
         if args.png:
             w, h = pages[args.page - 1]
             theme = system_theme() if args.theme == "auto" else args.theme
@@ -494,8 +725,7 @@ def main():
             with args.png.open("xb") as out:
                 out.write(png)
         else:
-            print("\033[2K", end="", file=sys.stderr, flush=True)
-            show(pdf, pages, View(args.page, "width" if args.width else "page", theme=args.theme))
+            show(pdf, pages, View(args.page, "width" if args.width else "page", theme=args.theme), notice)
 
 
 def stop(signum, frame):
